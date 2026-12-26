@@ -3,6 +3,7 @@ import SwiftUI
 struct HostExpansion {
     var expanded: Bool
     var details = false
+    var workstation: Set<WorkstationDetail> = []
     // nil means that this host has not received its first active GPU yet.
     var gpuIDs: Set<String>?
 
@@ -20,6 +21,8 @@ struct HostExpansion {
 
 struct ServerCard: View {
     @EnvironmentObject private var monitor: MonitorCoordinator
+    @Environment(\.monitorLayout) private var layout
+    @State private var history = UtilizationHistory()
     @ObservedObject var record: HostMonitor
     @ObservedObject var watches: ProcessWatchService
     @Binding var expansion: HostExpansion
@@ -35,17 +38,16 @@ struct ServerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if expansion.expanded {
-                Palette.line.frame(height: 1).padding(.horizontal, 14)
-                if let error = state.error { message(error, failure: state.connection == .failed) }
-                if let error = state.gpuError {
-                    switch error {
-                    case "MissingPynvml": message("GPU를 보려면 SSH 서버에 nvidia-ml-py를 설치하세요.")
-                    case "NVMLError_LibraryNotFound", "NVMLError_DriverNotLoaded":
-                        message("SSH 서버의 NVIDIA 드라이버와 NVML을 확인하세요.")
-                    default: message("GPU · " + error)
-                    }
+            if let error = state.error { message(error, failure: state.connection == .failed) }
+            if let error = state.gpuError {
+                switch error {
+                case "MissingPynvml": message("GPU를 보려면 SSH 서버에 nvidia-ml-py를 설치하세요.")
+                case "NVMLError_LibraryNotFound", "NVMLError_DriverNotLoaded":
+                    message("SSH 서버의 NVIDIA 드라이버와 NVML을 확인하세요.")
+                default: message("GPU · " + error)
                 }
+            }
+            if expansion.expanded {
                 if let snapshot = state.snapshot {
                     if state.isStale, let date = state.receivedAt {
                         message("이전 값 · " + date.formatted(date: .abbreviated, time: .standard))
@@ -54,15 +56,19 @@ struct ServerCard: View {
                     if desktop {
                         desktopBody(snapshot)
                     } else {
-                        WorkstationBody(snapshot: snapshot, stale: state.isStale)
+                        WorkstationBody(snapshot: snapshot, stale: state.isStale,
+                                        history: history, expanded: $expansion.workstation)
                     }
                     if snapshot.partial == true { message("일부 표시") }
                 } else if state.error == nil {
                     message(state.connection == .connecting ? "첫 표본 대기 중…" : "수신한 표본 없음")
                 }
                 if desktop { detachedWatches }
-                Color.clear.frame(height: 6)
+                Color.clear.frame(height: 12)
             }
+        }
+        .onReceive(record.$state) { reading in
+            history = .current(for: record, reading: reading, interval: monitor.effectiveInterval)
         }
         .onChange(of: initialGPU, initial: true) { _, id in
             if let id, expansion.gpuIDs == nil { expansion.gpuIDs = [id] }
@@ -79,40 +85,58 @@ struct ServerCard: View {
 
     private var header: some View {
         HStack(spacing: 0) {
-            Button(action: toggleHost) {
-                HStack(spacing: 9) {
-                    Circle().fill(statusColor).frame(width: 7, height: 7)
-                    Text(record.id).font(.system(size: 14, weight: .semibold)).tracking(-0.3)
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 5)
+            hostButton
+
+            if let snapshot = state.snapshot {
+                if desktop && !state.isStale {
+                    stat("CPU", snapshot.cpu.usagePercent)
+                    stat("RAM", Metric.ratio(snapshot.ram?.usedBytes, snapshot.ram?.totalBytes))
+                        .padding(.trailing, -layout.summaryGap / 2)
+                } else if !desktop && expansion.expanded && snapshot.gpus.count == 1, let gpu = snapshot.gpus.first {
+                    PhysicalGPUButton(gpu: gpu, stale: state.isStale, multiple: false, expanded: $expansion.workstation)
                 }
-                .padding(.leading, 15).frame(height: 46)
-            }.help(record.id + " · " + connection)
-                .accessibilityLabel("\(record.id), \(connection)")
-                .accessibilityHint(expansion.expanded ? "접기" : "펼치기")
-            if desktop, let snapshot = state.snapshot, !state.isStale {
-                Button {
-                    if expansion.expanded { expansion.details.toggle() }
-                    else { expansion.expanded = true; expansion.details = true }
-                } label: {
-                    HStack(spacing: 12) {
-                        stat("CPU", snapshot.cpu.usagePercent)
-                        stat("RAM", Metric.ratio(snapshot.ram?.usedBytes, snapshot.ram?.totalBytes))
-                    }.frame(height: 46)
-                }.help("CPU 코어 · 온도 · RAM 상세").accessibilityHint("CPU와 RAM 상세 보기")
             }
-            Button(action: toggleHost) {
-                HStack(spacing: 0) {
-                    if state.isStale {
-                        Text(connection).foregroundStyle(statusColor)
-                    } else if !desktop, let snapshot = state.snapshot {
-                        WorkstationSummary(snapshot: snapshot)
-                    }
-                    DisclosureArrow(expanded: expansion.expanded)
-                        .padding(.leading, 14).padding(.trailing, 13)
-                }.frame(height: 46)
-            }.accessibilityHint(expansion.expanded ? "장비 접기" : "장비 펼치기")
-        }.buttonStyle(RowButtonStyle()).font(.system(size: 12))
+        }
+        .buttonStyle(RowButtonStyle(radius: 10)).font(.system(size: layout.summarySize))
+        .frame(minHeight: 54)
+    }
+
+    private var hostButton: some View {
+        let tooltip = record.id + " · " + connection + (state.error.map { "\n" + $0 } ?? "")
+        let status = connection + (expansion.expanded ? ", 펼쳐짐" : ", 접힘")
+        return Button(action: toggleHost) {
+            HStack(spacing: layout.narrow ? 3 : 7) {
+                Text(record.id).font(.system(size: layout.narrow ? 13.5 : 14.5, weight: .semibold))
+                    .lineLimit(1).truncationMode(.middle).offset(y: -1)
+                DisclosureArrow(expanded: expansion.expanded)
+                Spacer(minLength: 0)
+                if state.isStale {
+                    Text(connection).foregroundStyle(statusColor).fixedSize()
+                } else if let snapshot = state.snapshot, !expansion.expanded {
+                    if desktop { temperatureWarning(snapshot) }
+                    else { WorkstationSummary(snapshot: snapshot) }
+                }
+            }
+            .padding(.horizontal, 9).frame(minHeight: 54)
+        }
+        .padding(.leading, -9)
+        .help(tooltip)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(status)
+        .accessibilityHint(expansion.expanded ? "장비 접기" : "장비 펼치기")
+    }
+
+    @ViewBuilder private func temperatureWarning(_ snapshot: ServerSnapshot) -> some View {
+        if let hottest = snapshot.gpus.compactMap(\.temperatureC).filter({ Palette.temperature($0) == Palette.red }).max() {
+            HStack(spacing: 5) {
+                if !layout.compact { MonitorGlyph.thermometer.icon(size: 13) }
+                Text(Metric.temperature(hottest)).font(.system(size: layout.narrow ? 11.5 : 12.5, weight: .semibold))
+            }
+            .foregroundStyle(Palette.red).fixedSize().offset(x: layout.compact ? 0 : 3, y: -1.5)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("최고 GPU 온도 " + Metric.temperature(hottest))
+            .help("최고 GPU 온도 " + Metric.temperature(hottest))
+        }
     }
 
     private func toggleHost() { expansion.expanded.toggle() }
@@ -137,16 +161,26 @@ struct ServerCard: View {
     }
 
     private func stat(_ label: String, _ value: Double?) -> some View {
-        HStack(spacing: 4) {
-            Text(label).foregroundStyle(Palette.muted)
-            Text(Metric.percent(value)).fontWeight(.semibold).foregroundStyle(Palette.utilization(value))
-        }.fixedSize().accessibilityElement(children: .combine)
+        let color = layout.usage(value, stale: false, summary: true)
+        return Button {
+            if expansion.expanded { expansion.details.toggle() }
+            else { expansion.expanded = true; expansion.details = true }
+        } label: {
+            HStack(spacing: layout.compact ? 3 : 5) {
+                Text(label).foregroundStyle(Palette.quiet)
+                Text(Metric.percent(value)).font(.system(size: layout.narrow ? 11.5 : 12.5, weight: .semibold))
+                    .foregroundStyle(color).underline(layout.differentiate && color == Palette.red)
+            }.offset(y: -1).padding(.horizontal, layout.summaryGap / 2).frame(minHeight: 36).fixedSize()
+        }
+        .help("CPU 코어 · 온도 · RAM 상세")
+        .accessibilityLabel(record.id + " " + label).accessibilityValue(Metric.percent(value))
+        .accessibilityHint(expansion.expanded && expansion.details ? "CPU와 RAM 상세 접기" : "CPU와 RAM 상세 보기")
     }
 
     private func message(_ text: String, failure: Bool = false) -> some View {
         Text(text).font(.system(size: 12)).foregroundStyle(failure ? Palette.red : Palette.muted)
             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            .padding(.horizontal, 15).padding(.vertical, 6)
+            .padding(.vertical, 6)
     }
 
     @ViewBuilder private func desktopBody(_ snapshot: ServerSnapshot) -> some View {
@@ -155,11 +189,11 @@ struct ServerCard: View {
         }
         ForEach(Array(snapshot.gpus.enumerated()), id: \.element.id) { offset, gpu in
             if offset == 0 || snapshot.gpus[offset - 1].name != gpu.name {
-                GPUColumns(model: gpu.name)
+                GPUColumns(row: .desktopHeader(gpu.name))
             }
             GPUCard(gpu: gpu, alias: record.id, bootID: snapshot.bootID,
                     stale: state.isStale, expanded: expansion.gpuIDs?.contains(gpu.id) ?? (gpu.id == initialGPU),
-                    watches: watches) { expansion.toggleGPU(gpu.id) }
+                    samples: history.values(for: gpu), watches: watches) { expansion.toggleGPU(gpu.id) }
         }
     }
 
@@ -176,13 +210,14 @@ struct ServerCard: View {
                     Text(watch.name).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                     WatchButton(status: watch.status, name: watch.name) { watches.cancel(key) }
-                }.font(.system(size: 12)).help("PID \(key.pid)").processBackground()
+                }.font(.system(size: 12)).help("PID \(key.pid)").frame(minHeight: 32).detailRule()
             }
         }
     }
 }
 
 struct SystemDetails: View {
+    @Environment(\.monitorLayout) private var layout
     let snapshot: ServerSnapshot
     let stale: Bool
     var body: some View {
@@ -191,16 +226,16 @@ struct SystemDetails: View {
             HStack {
                 Text(cpu.model).lineLimit(1).truncationMode(.middle).help(cpu.model)
                 Spacer()
-                Text(Metric.percent(cpu.usagePercent)).foregroundStyle(Palette.utilization(cpu.usagePercent, stale: stale))
+                Text(Metric.percent(cpu.usagePercent)).foregroundStyle(layout.usage(cpu.usagePercent, stale: stale))
                 Text(Metric.temperature(cpu.temperatureC))
             }
-            GaugeBar(percent: cpu.usagePercent, color: Palette.utilization(cpu.usagePercent, stale: stale))
+            GaugeBar(percent: cpu.usagePercent, color: layout.usage(cpu.usagePercent, stale: stale))
             if !cpu.logicalCoreUsage.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 72))], spacing: 6) {
                     ForEach(Array(cpu.logicalCoreUsage.enumerated()), id: \.offset) { index, value in
                         HStack(spacing: 4) {
                             Text("C\(index)").foregroundStyle(Palette.muted)
-                            Text(Metric.percent(value)).foregroundStyle(Palette.utilization(value, stale: stale))
+                            Text(Metric.percent(value)).foregroundStyle(layout.usage(value, stale: stale))
                         }.accessibilityElement(children: .combine)
                     }
                 }
@@ -213,10 +248,10 @@ struct SystemDetails: View {
                         Text("여유 \(Metric.gib(ram.availableBytes)) GiB")
                     }
                 }
-                GaugeBar(percent: percent, color: Palette.utilization(percent, stale: stale))
+                GaugeBar(percent: percent, color: layout.usage(percent, stale: stale))
             } else { Text("RAM 확인 불가") }
         }.font(.system(size: 11.5)).foregroundStyle(stale ? Palette.muted : Palette.text)
             .padding(10).background(Palette.subtle, in: RoundedRectangle(cornerRadius: 9))
-            .padding(.horizontal, 12).padding(.top, 8)
+            .padding(.bottom, 8)
     }
 }

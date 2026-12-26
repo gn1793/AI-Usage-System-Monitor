@@ -1,38 +1,52 @@
 import SwiftUI
 
 struct OpenAICreditCard: View {
-    @EnvironmentObject private var prefs: Preferences
+    let configuration: OpenAICreditConfiguration?
     let state: OpenAICreditState
     let isRefreshing: Bool
+    let now: Date
     let expanded: Bool
     let toggle: () -> Void
     let configure: () -> Void
 
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            VStack(spacing: 0) {
-                Button(action: toggle) {
-                    HStack(spacing: 8) {
-                        MonitorIcon("credit-card", size: 17)
-                        Text("OpenAI API")
-                        Spacer(minLength: 4)
-                        Text(balanceLabel(now: context.date)).font(.system(size: 12)).foregroundStyle(Palette.muted)
-                        Text(state.snapshot.map { money($0.remaining(at: context.date)) } ?? "—")
-                            .fontWeight(.semibold)
-                            .foregroundStyle(lastKnown(now: context.date) || state.snapshot == nil ? Palette.muted : Palette.text)
-                        DisclosureArrow(expanded: expanded).frame(width: 12).padding(.leading, 8)
-                    }
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .padding(.horizontal, 14).frame(height: 35).contentShape(Rectangle())
-                }
-                .buttonStyle(RowButtonStyle()).help(state.detail)
-                .accessibilityHint(expanded ? "결제 상세 접기" : "결제 상세 펼치기")
-                if expanded { details(now: context.date) }
+    // The header and the expanded balance share one clock for expiry and staleness.
+    func balanceButton(narrow: Bool) -> some View {
+        let label = balanceLabel(now: now)
+        let amount = state.snapshot.map { money($0.remaining(at: now)) } ?? "—"
+        let caption = HStack(spacing: narrow ? 4 : 6) {
+            Text("API").foregroundStyle(Palette.quiet)
+            if label != "잔액" {
+                Text(label.replacingOccurrences(of: " 잔액", with: "")).foregroundStyle(Palette.muted)
             }
+        }.font(.system(size: 11))
+        let price = Text(amount).font(.system(size: narrow ? 12 : 13, weight: .semibold)).tracking(-0.22)
+            .foregroundStyle(lastKnown(now: now) || state.snapshot == nil ? Palette.muted : Palette.text)
+        return Button(action: toggle) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: narrow ? 4 : 6) {
+                    caption
+                    price.offset(y: narrow ? -0.5 : -2)
+                }
+                VStack(alignment: .trailing, spacing: 0) {
+                    caption
+                    price
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .padding(.horizontal, narrow ? 4 : 8).frame(height: 32)
         }
+        .buttonStyle(RowButtonStyle(selected: expanded))
+        .help(label + " " + amount + "\n" + state.detail)
+        .accessibilityLabel("OpenAI API " + label)
+        .accessibilityValue(amount)
+        .accessibilityHint(expanded ? "결제 상세 접기" : "결제 상세 펼치기")
     }
 
-    private var source: OpenAICreditSource? { state.snapshot?.configuration.source ?? prefs.openAICredits?.source }
+    var body: some View {
+        details(now: now)
+    }
+
+    private var source: OpenAICreditSource? { state.snapshot?.configuration.source ?? configuration?.source }
 
     private func balanceLabel(now: Date) -> String {
         if state.snapshot?.isExpired(at: now) == true { return "만료" }
@@ -55,6 +69,19 @@ struct OpenAICreditCard: View {
 
     private func details(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("OpenAI API " + balanceLabel(now: now))
+                Spacer(minLength: 6)
+                Text(state.snapshot.map { money($0.remaining(at: now)) } ?? "—")
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .fontWeight(.semibold).foregroundStyle(Palette.text)
+            HStack {
+                Text("마지막 조회")
+                Spacer(minLength: 6)
+                if isRefreshing { ProgressView().controlSize(.mini) }
+                Text(state.updatedAt?.formatted(date: .abbreviated, time: .shortened) ?? "갱신 기록 없음")
+            }.font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
             ViewThatFits(in: .horizontal) {
                 HStack {
                     Text(sourceLabel)
@@ -74,18 +101,12 @@ struct OpenAICreditCard: View {
                 }
                 if snapshot.grants.count > 1 { grants(snapshot.grants) }
             }
-            HStack {
-                if let updated = state.updatedAt {
-                    Text("마지막 갱신 " + updated.formatted(date: .abbreviated, time: .shortened))
-                } else { Text("갱신 기록 없음") }
-                if isRefreshing { ProgressView().controlSize(.mini) }
-            }
             if state.snapshot == nil || state.isStale {
                 Text(state.detail).fixedSize(horizontal: false, vertical: true)
             }
-            if prefs.openAICredits == nil || prefs.openAICredits?.source == .brave {
+            if configuration == nil || configuration?.source == .brave {
                 BillingConnectionButton(title: "백그라운드 갱신 연결")
-            } else if prefs.openAICredits?.source == .webSession && state.status == .authenticationRequired {
+            } else if configuration?.source == .webSession && state.status == .authenticationRequired {
                 BillingConnectionButton(title: "결제 계정 다시 연결")
             }
             HStack(spacing: 14) {
@@ -95,7 +116,8 @@ struct OpenAICreditCard: View {
         }
         .font(.system(size: 12)).foregroundStyle(Palette.muted)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 9)
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .background(Palette.subtle, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func grants(_ grants: [OpenAICreditGrant]) -> some View {

@@ -1,12 +1,14 @@
 # AI Usage & System Monitor
 
-macOS 메뉴바에서 Codex·Claude Code 사용량, OpenAI API 잔액, SSH 서버의 CPU·RAM·GPU 상태를 한눈에 확인하세요.
+macOS 메뉴바에서 Codex·Claude Code의 남은 한도, OpenAI API 잔액, SSH 서버의 CPU·RAM·GPU 상태를 한눈에 확인하세요.
 
 ## UI
 
 | Desktop · GPU 프로세스와 종료 알림 | Workstation · Slurm 작업과 MIG |
 | :---: | :---: |
-| ![사용량 초기화 시간과 GPU별 실행 중인 프로세스를 보여 주는 밝은 화면](docs/images/desktop-demo.png) | ![Slurm 대기 사유와 MIG별 메모리 사용량을 보여 주는 어두운 화면](docs/images/workstation-demo.png) |
+| ![남은 한도와 초기화 시간, GPU별 프로세스와 종료 알림을 보여 주는 밝은 화면](docs/images/desktop-demo.png) | ![MIG별 사용률과 여유 메모리, Slurm 대기 사유를 보여 주는 어두운 화면](docs/images/workstation-demo.png) |
+
+두 서비스 모두 **바깥 링은 주간**, **안쪽 링은 5시간** 잔여량입니다. 큰 숫자는 Codex에서 주간, Claude Code에서 5시간 잔여량을 보여 줍니다.
 
 <sub>위 화면의 장비, 사용자, 작업, 사용량과 잔액은 모두 가상 데이터입니다.</sub>
 
@@ -26,7 +28,7 @@ cd AI-Usage-System-Monitor
 
 ### SSH 서버 연결 (선택)
 
-서버에 Python 3가 필요합니다. 암호 입력 없이 SSH로 접속되는지 확인한 뒤 **톱니바퀴 → 상세 설정 열기 → SSH Computers**에서 서버를 추가하세요.
+서버에 Python 3가 필요합니다. 암호 입력 없이 SSH로 접속되는지 확인한 뒤 **오른쪽 위 슬라이더 아이콘 → 상세 설정 열기 → SSH Computers**에서 서버를 추가하세요.
 
 **NVIDIA GPU**를 보려면 서버에 드라이버와 pip가 필요합니다. Mac에서 `my-server`를 SSH 별칭 또는 `user@host`로 바꿔 실행하면 [requirements.txt](requirements.txt)의 패키지를 해당 서버에 설치합니다.
 

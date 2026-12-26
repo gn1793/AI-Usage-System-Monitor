@@ -93,9 +93,11 @@ struct MIGInstance: Codable, Identifiable, Sendable {
     var utilizationPercent: Double?
     var temperatureC: Double?
     var assignment: String?
+    var utilizationSource: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case uuid, index, profile, assignment
+        case utilizationSource = "utilization_source"
         case memoryUsedBytes = "memory_used_bytes", memoryFreeBytes = "memory_free_bytes", memoryTotalBytes = "memory_total_bytes"
         case utilizationPercent = "utilization_percent", temperatureC = "temperature_c"
     }
@@ -138,12 +140,14 @@ struct GPUInfo: Codable, Identifiable, Sendable {
     var processesPartial: Bool? = nil
     var mig: [MIGInstance]? = nil
     var migStatus: String? = nil
+    var migWeightedUtilizationPercent: Double? = nil
     enum CodingKeys: String, CodingKey {
         case index, uuid, name
         case memoryUsedBytes = "memory_used_bytes", memoryFreeBytes = "memory_free_bytes", memoryTotalBytes = "memory_total_bytes"
         case utilizationPercent = "utilization_percent", temperatureC = "temperature_c"
         case smUtilizationPercent = "sm_utilization_percent"
         case processes, processesPartial = "processes_partial", mig, migStatus = "mig_status"
+        case migWeightedUtilizationPercent = "mig_weighted_utilization_percent"
     }
 }
 struct ServerSnapshot: Codable, Sendable {

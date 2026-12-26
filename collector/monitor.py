@@ -29,6 +29,7 @@ def emit(obj):
                 group['processes_partial'] = True
             elif key == 'mig':
                 group['mig_status'] = 'partial'
+                group.pop('mig_weighted_utilization_percent', None)
         elif obj.get('gpus'):
             obj['gpus'] = obj['gpus'][:len(obj['gpus']) // 2]
         else:
@@ -504,7 +505,157 @@ class GPM:
         self.active.clear()
 
 
-def mig_instances(nv, handle, assignments, gpm=None):
+DCGM_ACTIVITY = re.compile(
+    r'DCGM_FI_PROF_GR_ENGINE_(?:ACTIVE|UTIL_RATIO)\{(.*)\}\s+(\S+)(?:\s+(\d+))?', re.I)
+DCGM_LABEL = re.compile(r'\s*([:\w]+)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:,|$)')
+
+
+def dcgm_activity(text):
+    """Keep only unambiguous instance measurements. Never send exporter labels over SSH."""
+    values = {}
+    for line in text.splitlines():
+        if len(line) > 16384:
+            continue
+        match = DCGM_ACTIVITY.fullmatch(line.strip())
+        if not match:
+            continue
+        raw, value, timestamp = match.groups()
+        labels, pos = {}, 0
+        while pos < len(raw):
+            pair = DCGM_LABEL.match(raw, pos)
+            if not pair or pair[1] in labels:
+                break
+            labels[pair[1]] = pair[2]
+            pos = pair.end()
+        if pos != len(raw):
+            continue
+        uuid = labels.get('UUID') or labels.get('uuid', '')
+        if not uuid.startswith(('GPU-', 'MIG-')) or labels.get('uuid', uuid) != uuid:
+            continue
+        try:
+            # Prometheus text timestamps, when present, are milliseconds since the epoch.
+            if timestamp and abs(time.time() - int(timestamp) / 1000) > 35:
+                continue
+            gi = int(labels['GPU_I_ID']) if 'GPU_I_ID' in labels else None
+            ci = int(labels['GPU_CI_ID']) if 'GPU_CI_ID' in labels else None
+            fraction = gpu_metric(float(value), 0, 1)
+        except (ValueError, OverflowError):
+            continue
+        if fraction is None or (gi is None and (uuid.startswith('GPU-') or ci is not None)):
+            continue
+        key = (uuid, gi, ci)
+        # A metric can be repeated with workload labels. Never sum those rows.
+        reading = (fraction * 100, labels.get('GPU_I_PROFILE'))
+        values[key] = reading if values.get(key, reading) == reading else None
+    return values
+
+
+class DCGMExporter:
+    """Read the workstation's existing loopback exporter on demand, once per hardware snapshot."""
+    def __init__(self):
+        self.retry_at = 0
+        self.values = None
+
+    @staticmethod
+    def fetch():
+        from http.client import HTTPConnection
+        # Fixed loopback destination, no environment proxies, redirects or credentials.
+        connection = HTTPConnection('127.0.0.1', 9400, timeout=0.2)
+        limit = 2 * 1024 * 1024
+        deadline = time.monotonic() + 0.2
+        try:
+            connection.request('GET', '/metrics', headers={'Accept': 'text/plain', 'Connection': 'close'})
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return {}
+                data = bytearray()
+                while len(data) <= limit and time.monotonic() < deadline:
+                    chunk = response.read1(65536)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                else:
+                    return {}
+                if response.length:
+                    return {}
+                return dcgm_activity(data.decode('utf-8'))
+        finally:
+            connection.close()
+
+    def lookup(self, parent, row, gi, ci, whole):
+        if self.values is None:
+            if time.monotonic() < self.retry_at:
+                return None
+            self.values = optional(self.fetch) or {}
+            if not self.values:
+                self.retry_at = time.monotonic() + 60
+        # An exact MIG UUID or a physical UUID plus NVML GI/CI IDs identifies a device.
+        # The sparse NVML enumeration index and the DCGM GPU ordinal are not IDs.
+        keys = [(row['uuid'], None, None)]
+        if gi is not None:
+            if ci is not None:
+                keys.append((row['uuid'], gi, ci))
+            keys.append((row['uuid'], gi, None))
+            if parent and parent.startswith('GPU-'):
+                if ci is not None:
+                    keys.append((parent, gi, ci))
+                if whole:
+                    keys.append((parent, gi, None))
+        for key in keys:
+            if key in self.values:
+                reading = self.values[key]
+                if not reading:
+                    return None
+                percent, profile = reading
+                if profile and row['profile'] and profile.lower() != row['profile'].lower().split('c.')[-1]:
+                    return None
+                return percent
+        return None
+
+
+def mig_location(nv, instance, profile):
+    gi = optional(lambda: nv.nvmlDeviceGetGpuInstanceId(instance))
+    ci = optional(lambda: nv.nvmlDeviceGetComputeInstanceId(instance))
+    attrs = optional(lambda: nv.nvmlDeviceGetAttributes(instance))
+    gpu = getattr(attrs, 'gpuInstanceSliceCount', None)
+    compute = getattr(attrs, 'computeInstanceSliceCount', None)
+    if not (type(gpu) is int and type(compute) is int and 0 < compute <= gpu):
+        # Names use [<CI slices>c.]<GI slices>g.<memory>gb, never a VRAM fraction.
+        match = re.match(r'(?:(\d+)c\.)?(\d+)g\.', profile or '', re.I)
+        gpu = int(match[2]) if match else None
+        compute = int(match[1]) if match and match[1] else gpu
+    return (gi if type(gi) is int and 0 <= gi < 2 ** 32 - 1 else None,
+            ci if type(ci) is int and 0 <= ci < 2 ** 32 - 1 else None, gpu, compute)
+
+
+def mig_utilization(nv, handle, parent, instances, locations, complete, exporter):
+    for row, (gi, ci, gpu, compute) in zip(instances, locations):
+        if row['utilization_percent'] is None:
+            # A GPU instance can contain more than one compute instance. Do not
+            # repeat its shared activity on each child or on a partially visible GI.
+            whole = complete and gpu and gpu == compute and sum(loc[0] == gi for loc in locations) == 1
+            value = exporter.lookup(parent, row, gi, ci, whole)
+            if value is not None:
+                row.update(utilization_percent=value, utilization_source='dcgm')
+    if not complete or len({row['uuid'] for row in instances}) != len(instances):
+        return None
+    weighted, covered = 0.0, 0
+    for row, (_, _, gpu, compute) in zip(instances, locations):
+        if row['utilization_percent'] is None or not compute or not 0 < compute <= gpu:
+            return None
+        covered += compute
+        weighted += row['utilization_percent'] * compute
+    # Estimate the physical equivalent only with full, confirmed coverage.
+    # The one-slice profile gives the GPU's capacity, independent of visible partitions.
+    profile = optional(lambda: nv.nvmlDeviceGetGpuInstanceProfileInfo(handle, nv.NVML_GPU_INSTANCE_PROFILE_1_SLICE))
+    if profile is None:
+        profile = optional(lambda: nv.nvmlDeviceGetGpuInstanceProfileInfo(handle, nv.NVML_GPU_INSTANCE_PROFILE_1_SLICE, 1))
+    if getattr(profile, 'sliceCount', None) == 1 and getattr(profile, 'instanceCount', None) == covered:
+        return gpu_metric(weighted / covered)
+    return None
+
+
+def mig_instances(nv, handle, assignments, gpm=None, exporter=None, parent=None):
     if not hasattr(nv, 'nvmlDeviceGetMigMode'):
         return dict(mig_status='unsupported')
     try:
@@ -514,7 +665,7 @@ def mig_instances(nv, handle, assignments, gpm=None):
     except Exception as error:
         unsupported = isinstance(error, getattr(nv, 'NVMLError_NotSupported', ()))
         return dict(mig_status='unsupported' if unsupported else 'unavailable')
-    instances, failed = [], False
+    instances, locations, failed = [], [], False
     for index in range(count):
         try:
             instance = nv.nvmlDeviceGetMigDeviceHandleByIndex(handle, index)
@@ -532,16 +683,26 @@ def mig_instances(nv, handle, assignments, gpm=None):
         metrics = device_metrics(nv, instance)
         if gpm and metrics['utilization_percent'] is None:
             metrics['utilization_percent'] = gpm.measure(nv, instance, uuid, 'NVML_GPM_METRIC_GRAPHICS_UTIL')
+            if metrics['utilization_percent'] is not None:
+                metrics['utilization_source'] = 'gpm'
         instances.append(dict(uuid=uuid, index=index, profile=profile.group() if profile else None,
                               assignment=assignments.get(uuid), **metrics))
+        if exporter:
+            locations.append(mig_location(nv, instance, instances[-1]['profile']))
     if failed and not instances:
         return dict(mig_status='unavailable')
-    return dict(mig_status='partial' if failed else 'ok', mig=instances)
+    result = dict(mig_status='partial' if failed else 'ok', mig=instances)
+    if exporter and instances:
+        estimate = mig_utilization(nv, handle, parent, instances, locations, not failed, exporter)
+        if estimate is not None:
+            result['mig_weighted_utilization_percent'] = estimate
+    return result
 
 
 class GPUSampler:
     def __init__(self):
         self.gpm = GPM()
+        self.exporter = DCGMExporter()
         self.nvml = None
         self.handles = []
         self.metadata = []
@@ -577,6 +738,7 @@ class GPUSampler:
 
     def read(self, processes=None, slurm=None):
         self.gpm.warming = False
+        self.exporter.values = None
         if (self.nvml is None or self.error) and time.monotonic() >= self.next_retry:
             self.close()
             self.initialize()
@@ -596,7 +758,7 @@ class GPUSampler:
                     # physical SM activity separately from per-instance busy time.
                     metadata['sm_utilization_percent'] = self.gpm.measure(
                         nv, handle, metadata['uuid'], 'NVML_GPM_METRIC_SM_UTIL')
-                metadata.update(mig_instances(nv, handle, slurm.assignments, self.gpm))
+                metadata.update(mig_instances(nv, handle, slurm.assignments, self.gpm, self.exporter, metadata['uuid']))
             result.append(metadata)
         self.gpm.finish(nv)
         self.error = ' | '.join(errors)[:480] or None

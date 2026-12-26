@@ -1,109 +1,149 @@
 import SwiftUI
 
-private protocol GPUReadings: Sendable {
-    var utilizationPercent: Double? { get }
-    var memoryUsedBytes: Int64? { get }
-    var memoryTotalBytes: Int64? { get }
-    var memoryFreeBytes: Int64? { get }
-    var temperatureC: Double? { get }
+func gpuModel(_ name: String) -> String {
+    let prefix = ["NVIDIA GeForce ", "NVIDIA "].first(where: { name.hasPrefix($0) })
+    return String(name.dropFirst(prefix?.count ?? 0))
 }
-extension GPUInfo: GPUReadings {}
-extension MIGInstance: GPUReadings {}
 
+struct MemoryReading: View {
+    let used: Int64?
+    let total: Int64?
+    let free: Int64?
+    let stale: Bool
+    var detail = false
+    @Environment(\.monitorLayout) private var layout
+
+    var body: some View {
+        if let percent = Metric.ratio(used, total) {
+            let color = layout.usage(percent, stale: stale)
+            let amount = Text(Metric.gib(used)).fontWeight(detail ? .medium : .semibold)
+                .foregroundStyle(color).underline(layout.differentiate && color == Palette.red)
+            let unit = Text(" / \(Metric.gib(total, trim: true)) GiB")
+                .font(.system(size: layout.captionSize)).foregroundStyle(Palette.quiet)
+            Text("\(amount)\(unit)").tracking(-0.14)
+                .help("VRAM \(Metric.percent(percent)) 사용 · 여유 \(Metric.gib(free)) GiB")
+        } else { Text("—").foregroundStyle(Palette.muted) }
+    }
+}
+
+/// A single grid definition keeps the header and the two device types aligned.
 struct GPUColumns: View {
-    private let title: String
-    private let tooltip: String
-    private var readings: (any GPUReadings)?
-    private var smPercent: Double?
-    private var parentTemperature: Double?
-    private var stale = false
-    private var expanded: Bool?
-    private let reserveArrow: Bool
+    enum Row {
+        case desktopHeader(String)
+        case gpu(GPUInfo)
+        case workstationHeader
+        case instance(MIGInstance, index: Int, parent: GPUInfo)
+    }
+    let row: Row
+    var stale = false
+    var expanded: Bool?
+    var samples: [Double] = []
+    @Environment(\.monitorLayout) private var layout
 
-    init(model: String, reserveArrow: Bool = true) {
-        let prefix = ["NVIDIA GeForce ", "NVIDIA "].first(where: { model.hasPrefix($0) })
-        title = String(model.dropFirst(prefix?.count ?? 0))
-        tooltip = model
-        self.reserveArrow = reserveArrow
+    private var workstation: Bool {
+        switch row {
+        case .workstationHeader, .instance: true
+        default: false
+        }
     }
 
-    init(gpu: GPUInfo, stale: Bool, expanded: Bool? = nil) {
-        title = "GPU \(gpu.index)"
-        tooltip = gpu.name
-        readings = gpu
-        if gpu.utilizationPercent == nil { smPercent = gpu.smUtilizationPercent }
-        self.stale = stale
-        self.expanded = expanded
-        reserveArrow = expanded != nil
-    }
-
-    init(instance: MIGInstance, index: Int, parent: GPUInfo, stale: Bool) {
-        title = "MIG \(instance.index ?? index)"
-        tooltip = "GPU \(parent.index) · \(instance.uuid)"
-        readings = instance
-        if instance.temperatureC == nil { parentTemperature = parent.temperatureC }
-        self.stale = stale
-        reserveArrow = false
+    private var widths: (usage: CGFloat, memory: CGFloat, last: CGFloat) {
+        if layout.narrow { return workstation ? (40, 75, 59) : (40, 100, 39) }
+        if layout.compact { return workstation ? (43, 84, 65) : (43, 105, 48) }
+        return workstation ? (50, 95, 72) : (50, 114, 52)
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let compact = geometry.size.width < 370
-            let gap: CGFloat = compact ? 4 : 10
-            let padding: CGFloat = compact ? 10 : 14
-            let accessory = reserveArrow ? gap + 14 : 0
-            let unit = max(0, geometry.size.width - 2 * padding - 3 * gap - accessory) / 4.05
-            // Allow the shared temperature label ("GPU 86°C") even at 340pt.
-            let temperatureWidth = reserveArrow ? 0.75 * unit : max(64, 0.75 * unit)
-            HStack(spacing: gap) {
-                Text(title)
-                    .truncationMode(reserveArrow ? .middle : .tail)
-                    .frame(width: max(0, 1.85 * unit - temperatureWidth), alignment: .leading)
-                    .help(tooltip)
-                Group {
-                    if let readings {
-                        let percent = readings.utilizationPercent ?? smPercent
-                        Text((smPercent == nil ? "" : "SM ") + Metric.percent(percent)).fontWeight(.semibold)
-                            .foregroundStyle(Palette.utilization(percent, stale: stale))
-                            .help(smPercent == nil ? "GPU 사용률" : "물리 GPU의 연산 코어(SM) 사용률")
-                    } else { Text("사용률") }
-                }.frame(width: 0.75 * unit, alignment: .trailing)
-                Group {
-                    if let readings { memory(readings) } else { Text("VRAM 사용") }
-                }.frame(width: 1.45 * unit, alignment: .trailing)
-                Group {
-                    if let readings {
-                        let temperature = readings.temperatureC ?? parentTemperature
-                        let color = Palette.temperature(temperature, stale: stale)
-                        Text((parentTemperature == nil ? "" : "GPU ") + Metric.temperature(temperature))
-                            .foregroundStyle(color)
-                            .fontWeight(color == Palette.red ? .semibold : .regular)
-                            .help(parentTemperature == nil ? "온도" : "이 MIG의 물리 GPU에서 측정한 온도")
-                    } else { Text("온도") }
-                }.frame(width: temperatureWidth, alignment: .trailing)
-                if reserveArrow {
-                    DisclosureArrow(expanded: expanded == true).opacity(expanded == nil ? 0 : 1)
-                }
+        let header = expanded == nil
+        HStack(spacing: layout.gap) {
+            Group {
+                name.frame(maxWidth: .infinity, alignment: .leading)
+                usage.frame(width: widths.usage, alignment: .trailing)
+                memory.frame(width: widths.memory, alignment: .trailing)
+                last.frame(width: widths.last, alignment: .trailing)
             }
-            .lineLimit(1).minimumScaleFactor(0.8)
-            .font(.system(size: readings == nil ? 11.5 : 13, weight: readings == nil || expanded == true ? .medium : .regular))
-            .foregroundStyle(readings == nil || stale ? Palette.muted : Palette.text)
-            .padding(.leading, padding + 1).padding(.trailing, padding - 1)
-            .frame(width: geometry.size.width, height: geometry.size.height)
+            .offset(y: layout.narrow ? -1 : header ? -1.5 : -2)
+            DisclosureArrow(expanded: expanded == true)
+                .frame(width: 13).opacity(header ? 0 : 1)
         }
-        .frame(height: readings == nil ? 15.5 : 34)
-        .padding(.top, readings == nil ? 11 : 0).padding(.bottom, readings == nil ? 4 : 0)
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .font(.system(size: header ? layout.captionSize : layout.readingSize, weight: .regular))
+        .foregroundStyle(header ? Palette.quiet : stale ? Palette.muted : Palette.text)
+        .frame(minHeight: header ? 25 : 38)
     }
 
-    @ViewBuilder private func memory(_ gpu: any GPUReadings) -> some View {
-        if let percent = Metric.ratio(gpu.memoryUsedBytes, gpu.memoryTotalBytes) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(Metric.gib(gpu.memoryUsedBytes)).fontWeight(.semibold)
-                    .foregroundStyle(Palette.utilization(percent, stale: stale))
-                Text("/ \(Metric.gib(gpu.memoryTotalBytes, trim: true)) GiB")
-                    .font(.system(size: 12)).foregroundStyle(Palette.muted)
-            }.help("VRAM \(Metric.percent(percent)) 사용 · 여유 \(Metric.gib(gpu.memoryFreeBytes)) GiB")
-        } else { Text("—").foregroundStyle(Palette.muted) }
+    @ViewBuilder private var name: some View {
+        switch row {
+        case .desktopHeader(let model):
+            Text(gpuModel(model)).truncationMode(.middle).help(model)
+        case .workstationHeader:
+            Text("인스턴스")
+        case .gpu(let gpu):
+            label("GPU \(gpu.index)").help(gpu.name)
+        case .instance(let instance, let index, let parent):
+            label("MIG \(instance.index ?? index)").help("GPU \(parent.index) · \(instance.uuid)")
+        }
+    }
+
+    private func label(_ text: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            if layout.showHistory && !layout.narrow && !stale && samples.count >= 2 {
+                HStack(spacing: 0) {
+                    Text(text).fixedSize()
+                    Spacer(minLength: layout.compact ? 4 : 7)
+                    UtilizationTrace(samples: samples).offset(y: 2)
+                }
+            }
+            Text(text)
+        }
+    }
+
+    @ViewBuilder private var usage: some View {
+        switch row {
+        case .gpu(let gpu):
+            let sm = gpu.utilizationPercent == nil && gpu.smUtilizationPercent != nil
+            percent(gpu.utilizationPercent ?? gpu.smUtilizationPercent, sm: sm)
+                .help(sm ? "물리 GPU의 연산 코어(SM) 사용률" : "GPU 사용률")
+        case .instance(let instance, _, _): percent(instance.utilizationPercent)
+        default: Text("사용률")
+        }
+    }
+
+    private func percent(_ value: Double?, sm: Bool = false) -> some View {
+        let color = layout.usage(value, stale: stale)
+        return VStack(alignment: .trailing, spacing: 0) {
+            if sm { Text("SM").font(.system(size: 10)).foregroundStyle(Palette.quiet) }
+            Text(Metric.percent(value)).fontWeight(.semibold).foregroundStyle(color)
+                .underline(layout.differentiate && color == Palette.red)
+        }
+    }
+
+    @ViewBuilder private var memory: some View {
+        switch row {
+        case .gpu(let gpu):
+            MemoryReading(used: gpu.memoryUsedBytes, total: gpu.memoryTotalBytes, free: gpu.memoryFreeBytes, stale: stale)
+        case .instance(let instance, _, _):
+            if let bytes = instance.memoryFreeBytes, bytes >= 0 {
+                let unit = Text(" GiB").font(.system(size: layout.captionSize)).foregroundStyle(Palette.quiet)
+                Text("\(Metric.gib(bytes))\(unit)")
+            } else { Text("—").foregroundStyle(Palette.muted) }
+        default: Text(workstation ? "VRAM 여유" : "VRAM 사용")
+        }
+    }
+
+    @ViewBuilder private var last: some View {
+        switch row {
+        case .gpu(let gpu):
+            let color = Palette.temperature(gpu.temperatureC, stale: stale)
+            Text(Metric.temperature(gpu.temperatureC)).foregroundStyle(color)
+                .fontWeight(color == Palette.red ? .semibold : .regular)
+                .underline(layout.differentiate && color == Palette.red).help("온도")
+        case .instance(let instance, _, _):
+            if instance.assignment == "mine" { Text("내 작업") }
+            else if instance.assignment == "allocated" { Text("할당됨") }
+            else { Text("확인 불가").font(.system(size: layout.captionSize)).foregroundStyle(Palette.quiet) }
+        default: Text(workstation ? "할당" : "온도")
+        }
     }
 }
 
@@ -113,70 +153,66 @@ struct GPUCard: View {
     let bootID: String?
     let stale: Bool
     let expanded: Bool
+    let samples: [Double]
     @ObservedObject var watches: ProcessWatchService
     let toggle: () -> Void
 
     var body: some View {
         Button(action: toggle) {
-            GPUColumns(gpu: gpu, stale: stale, expanded: expanded)
+            GPUColumns(row: .gpu(gpu), stale: stale, expanded: expanded, samples: samples)
+                .padding(.horizontal, 9)
         }
-        .buttonStyle(RowButtonStyle())
+        .buttonStyle(RowButtonStyle(radius: 10)).padding(.horizontal, -9)
         .accessibilityLabel(description)
         .accessibilityHint(expanded ? "프로세스 접기" : "프로세스 펼치기")
         if expanded {
-            if let processes = gpu.processes {
-                if processes.isEmpty && gpu.processesPartial != true { message("실행 중인 연산 프로세스 없음") }
-                ForEach(processes) { process in
-                    processRow(process)
+            VStack(alignment: .leading, spacing: 0) {
+                if let processes = gpu.processes {
+                    if processes.isEmpty && gpu.processesPartial != true { message("실행 중인 연산 프로세스 없음") }
+                    ForEach(processes) { process in
+                        processRow(process)
+                    }
+                    if gpu.processesPartial == true { message("일부 표시 · 일부 프로세스 확인 불가") }
+                } else {
+                    message("프로세스 확인 불가")
                 }
-                if gpu.processesPartial == true { message("일부 표시 · 일부 프로세스 확인 불가") }
-            } else {
-                message("프로세스 확인 불가")
-            }
+            }.frame(maxWidth: .infinity, alignment: .leading).detailRule()
         }
     }
 
     private var description: String {
         let percent = Metric.ratio(gpu.memoryUsedBytes, gpu.memoryTotalBytes)
-        return "\(stale ? "이전 값, " : "")\(gpu.name) GPU \(gpu.index), 사용률 \(Metric.percent(gpu.utilizationPercent)), "
+        let metric = gpu.utilizationPercent == nil && gpu.smUtilizationPercent != nil ? "SM 사용률" : "사용률"
+        let reading = Metric.percent(gpu.utilizationPercent ?? gpu.smUtilizationPercent)
+        return "\(stale ? "이전 값, " : "")\(gpu.name) GPU \(gpu.index), \(metric) \(reading), "
             + "VRAM 사용 \(Metric.percent(percent)), 온도 \(Metric.temperature(gpu.temperatureC))"
     }
 
     private func message(_ text: String) -> some View {
-        Text(text).foregroundStyle(Palette.muted).frame(maxWidth: .infinity).processBackground()
+        Text(text).font(.system(size: 11.5)).foregroundStyle(Palette.quiet).frame(minHeight: 32)
     }
 
     private func processRow(_ process: GPUProcess) -> some View {
         let key = ProcessKey(alias: alias, bootID: bootID ?? "", pid: process.pid, starttime: process.starttime)
         let status = watches.status(for: key)
-        return HStack(spacing: 8) {
-            MonitorIcon("corner-down-right", size: 14).foregroundStyle(Palette.quiet)
+        return HStack(spacing: 9) {
             HStack(spacing: 0) {
                 if let parent = process.parentName {
-                    Text(parent + " → ").foregroundStyle(Palette.muted).truncationMode(.middle)
+                    Text(parent).foregroundStyle(Palette.muted).truncationMode(.middle)
+                    Text(" → ").foregroundStyle(Palette.muted).fixedSize()
                 }
                 Text(process.name).foregroundStyle(stale ? Palette.muted : Palette.text)
-                    .truncationMode(.middle).layoutPriority(1)
+                    .font(.system(size: 12, design: .monospaced))
+                    .truncationMode(.middle)
             }
-            .font(.system(size: 12, weight: .medium, design: .monospaced)).tracking(-0.25)
             .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             .help((process.parentName.map { $0 + " → " } ?? "") + "\(process.name) · PID \(process.pid)")
-            Text(Metric.elapsed(process.elapsedSeconds)).foregroundStyle(Palette.muted)
-                .padding(.trailing, 4).fixedSize()
+            Text(Metric.elapsed(process.elapsedSeconds)).foregroundStyle(Palette.muted).fixedSize()
             WatchButton(status: status, name: process.name) {
                 Task { await watches.toggle(key, gpuIndex: gpu.index, name: process.name) }
             }
             .disabled(status == nil && (stale || UUID(uuidString: key.bootID) == nil))
-        }.processBackground()
-    }
-}
-
-extension View {
-    func processBackground() -> some View {
-        font(.system(size: 12)).padding(.leading, 10).padding(.trailing, 6)
-            .frame(minHeight: 40)
-            .background(Palette.subtle, in: RoundedRectangle(cornerRadius: 9))
-            .padding(.horizontal, 12).padding(.top, 2).padding(.bottom, 4)
+        }.font(.system(size: 12)).frame(minHeight: 32)
     }
 }
 
@@ -184,7 +220,6 @@ struct WatchButton: View {
     let status: WatchStatus?
     let name: String
     let action: () -> Void
-    @State private var hovering = false
 
     private var title: String {
         switch status {
@@ -198,14 +233,19 @@ struct WatchButton: View {
     var body: some View {
         let on = status == .watching
         Button(action: action) {
-            HStack(spacing: 5) {
-                MonitorIcon(on ? "bell-ring" : "bell", size: 14)
-                Text(title).font(.system(size: 12, weight: .medium))
-            }.foregroundStyle(on || hovering ? Palette.green : status == nil ? Palette.text : Palette.muted)
-                .padding(.horizontal, 9).frame(height: 28)
-                .background(on ? Palette.highlight : Palette.card, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(on ? Palette.bar : Palette.thin, lineWidth: 1))
-        }.fixedSize().onHover { hovering = $0 }
-            .accessibilityLabel("\(name) \(title)").accessibilityHint(status == nil ? "감시 시작" : "감시 해제")
+            HStack(spacing: 4) {
+                MonitorIcon(on ? "bell-ring" : "bell", size: 16)
+                if status == .pending || status == .requesting {
+                    Text(title).font(.system(size: 11))
+                }
+            }
+            .foregroundStyle(on ? Palette.ink : Palette.muted)
+            .padding(.horizontal, 7).frame(minWidth: 30, minHeight: 30)
+            .background(on ? Palette.highlight : .clear, in: RoundedRectangle(cornerRadius: 9))
+        }
+        .fixedSize().buttonStyle(RowButtonStyle())
+        .help(name + " · " + title + (status == nil ? " 켜기" : " · 해제"))
+        .accessibilityLabel("\(name) \(title)").accessibilityHint(status == nil ? "감시 시작" : "감시 해제")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }

@@ -78,6 +78,9 @@ struct Dashboard: View {
         .onChange(of: prefs.showAPI) { _, visible in
             if !visible && presentation.quotaRow == .api { presentation.quotaRow = nil }
         }
+        .onChange(of: prefs.showAntigravity) { _, visible in
+            if !visible && presentation.quotaRow == .antigravity { presentation.quotaRow = nil }
+        }
         .onChange(of: topHeight + (settings ? 0 : listHeight) + footerHeight) { _, height in
             fitHeight(ceil(height))
         }
@@ -214,6 +217,10 @@ struct Dashboard: View {
             DisplayOption(title: "정상 수치에도 색상 표시", value: $options.colorNormal)
             DisplayOption(title: "GPU 사용률 추이", value: $options.showHistory)
             DisplayOption(title: "API 잔액 표시", value: $prefs.showAPI)
+            if quotas.antigravityClient != nil {
+                DisplayOption(title: "Antigravity 한도 자동 갱신", value: $prefs.showAntigravity)
+                    .help("대화 활동이 감지되거나 화면이 열려 있을 때 agy usage로 한도를 확인합니다.")
+            }
             DisplayOption(title: "주간 한도 표시", value: $prefs.showWeekly)
             setting("처음 열 화면") {
                 Menu {
@@ -284,7 +291,8 @@ struct Dashboard: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if quotas.isRefreshing {
+        // Antigravity has its own progress indicator and refreshes frequently.
+        if quotas.isRefreshingProviders || quotas.isRefreshingCredits {
             Text("갱신 중…")
         } else if !monitor.hosts.isEmpty {
             let allOnline = monitor.onlineCount == monitor.hosts.count
@@ -292,7 +300,7 @@ struct Dashboard: View {
                 Circle().fill(allOnline ? Palette.bar : Palette.orange).frame(width: 6, height: 6)
                 Text(allOnline ? "\(monitor.onlineCount)대 연결됨" : "연결 \(monitor.onlineCount)/\(monitor.hosts.count)")
             }.fixedSize().accessibilityElement(children: .combine)
-        } else if let date = quotas.providers.compactMap(\.updatedAt).max() {
+        } else if let date = quotas.lastQuotaUpdate {
             Text("갱신 " + date.formatted(date: .omitted, time: .shortened))
         }
     }

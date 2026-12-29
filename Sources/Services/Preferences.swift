@@ -17,6 +17,7 @@ final class Preferences: ObservableObject {
     static let heightRange = 240.0...1600.0
     private let defaults: UserDefaults
     @Published var showWeekly: Bool { didSet { defaults.set(showWeekly, forKey: "display.weekly") } }
+    @Published var showAntigravity: Bool { didSet { defaults.set(showAntigravity, forKey: "display.antigravity") } }
     @Published var showAPI: Bool { didSet { defaults.set(showAPI, forKey: "display.api") } }
     @Published var initialMode: HostKind { didSet { defaults.set(initialMode.rawValue, forKey: "display.initial") } }
     @Published private(set) var autoHeight: Bool
@@ -46,6 +47,7 @@ final class Preferences: ObservableObject {
             return value.isFinite && range.contains(value) ? value : fallback
         }
         showWeekly = defaults.object(forKey: "display.weekly") as? Bool ?? true
+        showAntigravity = defaults.object(forKey: "display.antigravity") as? Bool ?? true
         showAPI = defaults.object(forKey: "display.api") as? Bool ?? true
         initialMode = HostKind(rawValue: defaults.string(forKey: "display.initial") ?? "") ?? .desktop
         popupHeight = size("popup.height", fallback: Self.defaultHeight, range: Self.heightRange)

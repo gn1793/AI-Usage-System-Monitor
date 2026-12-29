@@ -5,7 +5,7 @@ import Combine
 final class MonitorApplicationDelegate: NSObject, NSApplicationDelegate {
     private let prefs = Preferences()
     private let monitor = MonitorCoordinator()
-    private let quotas = AIQuotaService()
+    private let quotas = AIQuotaService(antigravityClient: .installed())
     private var status: StatusItemController?
     private var subscriptions = Set<AnyCancellable>()
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -14,6 +14,12 @@ final class MonitorApplicationDelegate: NSObject, NSApplicationDelegate {
         monitor.watches.prepareNotifications()
         status = StatusItemController(prefs: prefs, monitor: monitor, quotas: quotas)
         monitor.setRealtime(prefs.realtime); monitor.setEnergySaving(prefs.energySaving)
+        prefs.$showAntigravity.sink { [weak self] enabled in
+            self?.quotas.setAntigravityEnabled(enabled)
+        }.store(in: &subscriptions)
+        monitor.$visibleSurfaces.map { !$0.isEmpty }.removeDuplicates().sink { [weak self] visible in
+            self?.quotas.setDashboardVisible(visible)
+        }.store(in: &subscriptions)
         monitor.reconcile(prefs.hosts); quotas.configureCredits(prefs.openAICredits); quotas.start()
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(claudeDidChange(_:)),
             name: ClaudeStatusLine.changed, object: nil)
